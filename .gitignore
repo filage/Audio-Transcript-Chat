@@ -1,0 +1,45 @@
+node_modules/
+dist/
+build/
+.env
+.env.local
+*.log
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Prisma / DB
+backend/dev.db*
+backend/prisma/dev.db*
+backend/prisma/migrations/dev/
+
+# Uploads
+backend/uploads/
+ml-service/cache/
+
+# Local frontend artifacts
+frontend/dist/
+frontend/node_modules/
+frontend/tsconfig.tsbuildinfo
+
+# Local backend artifacts
+backend/dist/
+backend/node_modules/
+
+# Thesis materials
+*.docx
+*.pdf
+~$*
+~WRL*.tmp
+thesis_diagrams/
+generate_thesis_docx.py
+generate_thesis_docx_fixed.py
+generate_thesis_docx_v3.py
+
+# OS / editor
+.idea/
+.vscode/

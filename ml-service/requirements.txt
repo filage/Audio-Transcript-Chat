@@ -1,0 +1,6 @@
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+python-multipart==0.0.12
+python-dotenv==1.0.1
+ffmpeg-python==0.2.0
+whisperx @ git+https://github.com/m-bain/whisperX.git@main

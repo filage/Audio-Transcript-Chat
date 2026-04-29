@@ -1,0 +1,82 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id          String   @id
+  displayName String?
+  createdAt   DateTime @default(now())
+  chats       Chat[]
+  audios      Audio[]
+}
+
+model Chat {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title     String    @default("Новый чат")
+  audioId   String?   @unique
+  audio     Audio?    @relation(fields: [audioId], references: [id], onDelete: SetNull)
+  messages  Message[]
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@index([userId, updatedAt])
+}
+
+model Audio {
+  id            String      @id @default(cuid())
+  userId        String
+  user          User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  originalName  String
+  storagePath   String
+  durationSec   Float       @default(0)
+  language      String?
+  speakerLabels String?     // JSON: { "SPEAKER_00": "Иван" }
+  diarized      Boolean     @default(false)
+  transcript    Transcript?
+  analysis      Analysis?
+  chat          Chat?
+  createdAt     DateTime    @default(now())
+}
+
+model Transcript {
+  id       String @id @default(cuid())
+  audioId  String @unique
+  audio    Audio  @relation(fields: [audioId], references: [id], onDelete: Cascade)
+  fullText String
+  segments String // JSON
+}
+
+model Analysis {
+  id                String  @id @default(cuid())
+  audioId           String  @unique
+  audio             Audio   @relation(fields: [audioId], references: [id], onDelete: Cascade)
+  summary           String  @default("")
+  tasks             String  @default("[]") // JSON
+  facts             String  @default("[]") // JSON
+  sentimentOverall  String  @default("neutral")
+  sentimentTimeline String  @default("[]") // JSON
+  keywords          String  @default("[]") // JSON
+  speakers          String  @default("[]") // JSON
+  createdAt         DateTime @default(now())
+}
+
+model Message {
+  id               String   @id @default(cuid())
+  chatId           String
+  chat             Chat     @relation(fields: [chatId], references: [id], onDelete: Cascade)
+  role             String   // user | assistant | system
+  content          String
+  reasoningDetails String?  // JSON
+  tokensIn         Int?
+  tokensOut        Int?
+  createdAt        DateTime @default(now())
+
+  @@index([chatId, createdAt])
+}
