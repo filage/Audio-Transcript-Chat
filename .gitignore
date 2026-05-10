@@ -33,6 +33,7 @@ backend/node_modules/
 # Thesis materials
 *.docx
 *.pdf
+*.pptx
 ~$*
 ~WRL*.tmp
 thesis_diagrams/
@@ -43,3 +44,7 @@ generate_thesis_docx_v3.py
 # OS / editor
 .idea/
 .vscode/
+
+# Windsurf / agent metadata
+.agents/
+.windsurf/
