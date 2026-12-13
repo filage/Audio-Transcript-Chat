@@ -29,6 +29,9 @@ frontend/tsconfig.tsbuildinfo
 # Local backend artifacts
 backend/dist/
 backend/node_modules/
+backend/tests/.tmp-*/
+output/playwright/
+.playwright-cli/
 
 # Thesis materials
 *.docx
@@ -48,3 +51,10 @@ generate_thesis_docx_v3.py
 # Windsurf / agent metadata
 .agents/
 .windsurf/
+
+# Local presentation drafts, desktop captures and agent tooling
+/create_speech_plan_docx.py
+/generate_presentation.js
+/generate_presentation_v*.js
+/firefox_*.png
+/skills-lock.json

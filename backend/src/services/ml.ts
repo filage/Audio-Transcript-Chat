@@ -2,12 +2,16 @@ import fs from "node:fs";
 import FormData from "form-data";
 import axios from "axios";
 import { env } from "../env.js";
+import { transcribeLocal } from "./local-ml.js";
+import { transcribeSoniox } from "./soniox.js";
 
 export type WhisperWord = {
   start: number;
   end: number;
   word: string;
   speaker?: string | null;
+  confidence?: number;
+  language?: string;
 };
 
 export type WhisperSegment = {
@@ -16,6 +20,8 @@ export type WhisperSegment = {
   text: string;
   speaker?: string | null;
   words: WhisperWord[];
+  confidence?: number;
+  language?: string;
 };
 
 export type TranscriptionResult = {
@@ -24,9 +30,17 @@ export type TranscriptionResult = {
   segments: WhisperSegment[];
   fullText: string;
   diarized: boolean;
+  provider?: string;
+  warnings?: string[];
 };
 
+export const transcriptionProviders = ["local", "soniox", "groq"] as const;
+export type TranscriptionProvider = typeof transcriptionProviders[number];
+
 export type TranscriptionOptions = {
+  jobId?: string;
+  onAnalysis?: (completed:number,count:number)=>void;
+  provider?: string;
   language?: string;
 };
 
@@ -103,6 +117,11 @@ function normalizeSegments(data: GroqTranscriptionResponse): WhisperSegment[] {
 }
 
 export async function transcribeFile(filePath: string, originalName: string, options?: TranscriptionOptions): Promise<TranscriptionResult> {
+  const provider = options?.provider ?? env.TRANSCRIPTION_PROVIDER;
+  if (provider === "local") return transcribeLocal(filePath, options);
+  if (provider === "soniox") return transcribeSoniox(filePath, originalName, options);
+  if (provider !== "groq") throw new Error("Неизвестный TRANSCRIPTION_PROVIDER. Используйте local, soniox или groq.");
+  if (!env.GROQ_API_KEY) throw new Error("Добавьте GROQ_API_KEY в backend/.env");
   const form = new FormData();
   form.append("file", fs.createReadStream(filePath), { filename: originalName });
   form.append("model", env.GROQ_TRANSCRIPTION_MODEL);
@@ -139,6 +158,7 @@ export async function transcribeFile(filePath: string, originalName: string, opt
       segments,
       fullText,
       diarized: false,
+      provider: "groq",
     };
   } catch (error: any) {
     const status = error?.response?.status;

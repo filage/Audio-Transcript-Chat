@@ -1,0 +1,1 @@
+ALTER TABLE "User" ADD COLUMN "audioMode" TEXT NOT NULL DEFAULT 'local';

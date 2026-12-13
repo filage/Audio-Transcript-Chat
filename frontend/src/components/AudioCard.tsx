@@ -1,131 +1,225 @@
-import { useEffect, useRef, useState } from "react";
+import { waveStyle } from "./RecordingWave";
+import RecordingActions from "./RecordingActions";
+import { AudioLines, Volume1, Volume2, VolumeX } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import WaveSurfer from "wavesurfer.js";
-import { Play, Pause, ChevronDown, ChevronUp, Smile, Meh, Frown, Edit3, Check, X, RotateCw, Download } from "lucide-react";
-import { api, API_BASE, CLIENT_ID, type Chat, type Segment } from "../lib/client";
-import { formatTime, speakerColor, speakerLabel } from "../lib/format";
+import { Pencil, Check, X, Play, Pause, ChevronDown, ChevronUp, RotateCw, Download } from "lucide-react";
+import { api, apiError, notifyRecordsChanged, API_BASE, CLIENT_ID, type Chat, type Evidence, type Segment } from "../lib/client";
+import { formatTime, speakerLabel, speakerTone, readableSpeakers } from "../lib/format";
 
-type Tab = "summary" | "tasks" | "facts" | "sentiment" | "transcript";
+import SpeakerTranscript from "./SpeakerTranscript";
+import { RotateCcw, FileText, Captions, Music2 } from "lucide-react";
 
-const SENTIMENT_ICON: Record<string, JSX.Element> = {
-  positive: <Smile className="w-4 h-4 text-emerald-400" />,
-  neutral: <Meh className="w-4 h-4 text-ink-300" />,
-  negative: <Frown className="w-4 h-4 text-rose-400" />,
-};
+type Tab = "summary" | "transcript";
 
-export default function AudioCard({ chat, onUpdate }: { chat: Chat; onUpdate: () => void | Promise<void> }) {
+const roleNames = { manager: "Оркестратор", analyst: "Аналитик", reviewer: "Проверяющий" };
+
+export default function AudioCard({ chat, onUpdate, initialSegment }: { chat: Chat; onUpdate: () => void | Promise<void>; initialSegment?: number }) {
   const audio = chat.audio!;
   const segments: Segment[] = audio.transcript?.segments ?? [];
   const labels = audio.speakerLabels ?? {};
   const a = audio.analysis;
-  const hasLongFullText = (audio.transcript?.fullText?.length ?? 0) > 900;
+  const report = audio.transcript?.processingReport;
+  const hasAudio = audio.hasAudio !== false;
+  const speakerCount = new Set(segments.map((segment) => segment.speaker).filter(Boolean)).size;
 
-  const [tab, setTab] = useState<Tab>("summary");
+  const [draftTitle,setDraftTitle]=useState<string|null>(null);
+  const [renaming,setRenaming]=useState(false);
+  async function rename(){
+    const title=draftTitle?.trim();
+    if(!title||renaming)return;
+    if(title===chat.title){setDraftTitle(null);return;}
+    setRenaming(true);
+    setError("");
+    try{
+      await api.patch("/chats/"+chat.id+"/title",{title,previous:chat.title});
+      notifyRecordsChanged();
+      await onUpdate();
+      setDraftTitle(null);
+    }catch(cause){setError(apiError(cause,"Не удалось изменить название."));}
+    finally{setRenaming(false);}
+  }
+  const [tab, setTab] = useState<Tab>("transcript");
+  const [focusIndex, setFocusIndex] = useState(initialSegment);
   const [expanded, setExpanded] = useState(true);
   const [playing, setPlaying] = useState(false);
+  const [speed,setSpeed]=useState(1);
+  const [volume,setVolume]=useState(()=>{
+    const saved=Number(localStorage.getItem("echo.player.volume")??100);
+    return Number.isFinite(saved)?Math.min(100,Math.max(0,saved)):100;
+  });
+  const lastVolume=useRef(volume||100);
+  const [hoverTime,setHoverTime]=useState<number|null>(null);
+  const [following,setFollowing]=useState(true);
+  const [jump,setJump]=useState(0);
+  const exportBox=useRef<HTMLDetailsElement>(null);
   const [currentTime, setCurrentTime] = useState(0);
-  const [editingSpeaker, setEditingSpeaker] = useState<string | null>(null);
-  const [editValue, setEditValue] = useState("");
   const [waveReady, setWaveReady] = useState(false);
   const [refreshingAnalysis, setRefreshingAnalysis] = useState(false);
   const [downloadingAudio, setDownloadingAudio] = useState(false);
-  const [fullTextExpanded, setFullTextExpanded] = useState(false);
+  const [error, setError] = useState("");
+  const [audioError, setAudioError] = useState(false);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const wsRef = useRef<WaveSurfer | null>(null);
+  const sampleEndRef = useRef<number | null>(null);
   const pendingSeekRef = useRef<number | null>(null);
+  const readyRef = useRef(false);
 
   useEffect(() => {
     if (!containerRef.current || wsRef.current) return;
     const ws = WaveSurfer.create({
       container: containerRef.current,
-      waveColor: "#3a4666",
-      progressColor: "#7c5cff",
-      cursorColor: "#a589ff",
-      barWidth: 2,
-      barGap: 1,
-      barRadius: 2,
-      height: 56,
+      ...waveStyle,
       url: `${API_BASE}/api/audio/${audio.id}/file`,
       fetchParams: { headers: { "X-Client-Id": CLIENT_ID } },
     });
     wsRef.current = ws;
     setWaveReady(false);
+    setAudioError(false);
+    ws.on("error", () => setAudioError(true));
     ws.on("ready", () => {
+      readyRef.current = true;
       setWaveReady(true);
       const pendingSeek = pendingSeekRef.current;
       if (pendingSeek !== null) {
         const dur = ws.getDuration() || audio.durationSec;
         if (dur > 0) {
           ws.seekTo(Math.min(0.999, pendingSeek / dur));
-          ws.play();
+          void ws.play().catch(() => setPlaying(false));
         }
         pendingSeekRef.current = null;
       }
     });
     ws.on("play", () => setPlaying(true));
-    ws.on("pause", () => setPlaying(false));
+    ws.on("pause", () => {setPlaying(false);setCurrentTime(ws.getCurrentTime());});
     ws.on("finish", () => setPlaying(false));
-    ws.on("audioprocess", (t) => setCurrentTime(t));
+    let lastPaint=-1;
+    ws.on("audioprocess", (t) => {
+      if(Math.abs(t-lastPaint)>=0.065){lastPaint=t;setCurrentTime(t);}
+      if (sampleEndRef.current !== null && t >= sampleEndRef.current) { ws.pause(); sampleEndRef.current = null; }
+    });
     ws.on("seeking", (t) => setCurrentTime(t));
-    ws.on("interaction", () => setCurrentTime(ws.getCurrentTime()));
+    ws.on("interaction", () => {sampleEndRef.current=null;setCurrentTime(ws.getCurrentTime());});
     return () => {
       ws.destroy();
       wsRef.current = null;
+      readyRef.current = false;
       pendingSeekRef.current = null;
       setWaveReady(false);
     };
-  }, [audio.id, audio.durationSec]);
+  }, [audio.id, audio.durationSec, hasAudio]);
+
+  useEffect(()=>{
+    wsRef.current?.setVolume(volume/100);
+    if(volume>0)lastVolume.current=volume;
+    localStorage.setItem("echo.player.volume",String(volume));
+  },[volume,audio.id,audio.durationSec,hasAudio]);
 
   useEffect(() => {
-    const onSeek = (event: Event) => {
-      const detail = (event as CustomEvent<{ seconds?: number }>).detail;
-      if (typeof detail?.seconds === "number") seekTo(detail.seconds);
-    };
-    window.addEventListener("audiochat:seek", onSeek as EventListener);
-    return () => window.removeEventListener("audiochat:seek", onSeek as EventListener);
-  }, []);
+    if (initialSegment === undefined) return;
+    setTab("transcript");
+    setExpanded(true);
+    setFocusIndex(initialSegment);
+  }, [initialSegment]);
+
+  const sourceSeconds = initialSegment === undefined ? undefined : segments[initialSegment]?.start;
+  useEffect(() => {
+    if (!waveReady || !hasAudio || sourceSeconds === undefined) return;
+    const ws = wsRef.current;
+    if (ws) {
+      ws.setTime(Math.min(sourceSeconds, ws.getDuration()));
+      setCurrentTime(sourceSeconds);
+    }
+  }, [hasAudio, sourceSeconds, waveReady]);
+
+
 
   function togglePlay() {
-    wsRef.current?.playPause();
+    void wsRef.current?.playPause().catch(() => setPlaying(false));
   }
 
-  function seekTo(sec: number) {
+  function skip(delta:number){
+    const ws=wsRef.current;
+    if(!ws||!waveReady)return;
+    sampleEndRef.current=null;
+    const target=Math.min(ws.getDuration(),Math.max(0,ws.getCurrentTime()+delta));
+    ws.setTime(target);
+    setCurrentTime(target);
+  }
+  useEffect(()=>{
+    if(waveReady)wsRef.current?.setPlaybackRate(speed,true);
+  },[speed,waveReady]);
+
+  const seekTo = useCallback((sec: number, stopAt?: number) => {
+    sampleEndRef.current = stopAt ?? null;
     const ws = wsRef.current;
-    if (!ws) return;
+    if (!ws || !readyRef.current) {
+      pendingSeekRef.current = sec;
+      return;
+    }
     const dur = ws.getDuration();
-    if (waveReady && dur > 0) {
+    if (dur > 0) {
       ws.seekTo(Math.min(0.999, sec / dur));
-      ws.play();
+      void ws.play().catch(() => setPlaying(false));
       setCurrentTime(sec);
       return;
     }
     pendingSeekRef.current = sec;
+  }, []);
+
+  useEffect(() => {
+    const onSeek = (event: Event) => {
+      const {seconds,index:fragment}=(event as CustomEvent).detail??{};
+      if(!hasAudio&&Number.isInteger(fragment)&&segments[fragment]){
+        setTab("transcript");setExpanded(true);setFocusIndex(fragment);setJump(n=>n+1);return;
+      }
+      if(!hasAudio || !Number.isFinite(seconds) || seconds<0)return;
+      const index=segments.findIndex(s=>s.end>seconds);
+      if(index<0){setError("Таймкод за пределами транскрипта.");return;}
+      setTab("transcript");
+      setExpanded(true);
+      setFocusIndex(index);
+      setJump(n=>n+1);
+      const start=segments[index].start;
+      seekTo(start>seconds && start-seconds<1 ? start : seconds);
+    };
+    window.addEventListener("audiochat:seek",onSeek);
+    return ()=>window.removeEventListener("audiochat:seek",onSeek);
+  },[segments,hasAudio,seekTo]);
+
+  function openTime(seconds:number){
+    window.dispatchEvent(new CustomEvent("audiochat:seek",{detail:{seconds}}));
   }
 
-  async function saveSpeaker(id: string) {
-    const newLabels = { ...labels, [id]: editValue.trim() };
-    if (!editValue.trim()) delete newLabels[id];
-    await api.patch(`/chats/${chat.id}/speakers`, { labels: newLabels });
-    setEditingSpeaker(null);
-    onUpdate();
+  function showEvidence(index: number) {
+    setJump(n=>n+1);
+    if(hasAudio&&segments[index])seekTo(segments[index].start);
+    setFocusIndex(index);
+    setExpanded(true);
+    setTab("transcript");
   }
 
   async function refreshAnalysis() {
     setRefreshingAnalysis(true);
+    setError("");
     try {
-      await api.post(`/chats/${chat.id}/analyze`);
+      await api.post(`/chats/${chat.id}/analyze`, undefined, { timeout: 600_000 });
       await Promise.resolve(onUpdate());
-    } catch (e: any) {
-      alert(`Ошибка анализа: ${e?.response?.data?.error ?? e?.message}`);
+    } catch (cause) {
+      setError(apiError(cause, "Не удалось обновить анализ."));
     } finally {
       setRefreshingAnalysis(false);
     }
   }
 
-  async function downloadAudio() {
+  async function download(format:"audio"|"txt"|"srt"|"vtt") {
+    if(exportBox.current)exportBox.current.open=false;
     setDownloadingAudio(true);
+    setError("");
     try {
-      const res = await fetch(`${API_BASE}/api/audio/${audio.id}/file`, {
+      const path=format==="audio"?`audio/${audio.id}/file`:`chats/${chat.id}/export/${format}`;
+      const res = await fetch(`${API_BASE}/api/${path}`, {
         headers: { "X-Client-Id": CLIENT_ID },
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -133,114 +227,146 @@ export default function AudioCard({ chat, onUpdate }: { chat: Chat; onUpdate: ()
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
-      link.download = audio.originalName || "audio";
+      link.download = format==="audio" ? audio.originalName || "audio" : chat.title.replace(/[\\/:*?"<>|]/g,"_")+"."+format;
       document.body.appendChild(link);
       link.click();
       link.remove();
-      URL.revokeObjectURL(url);
-    } catch (e: any) {
-      alert(`Ошибка скачивания: ${e?.message ?? "unknown error"}`);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      setError("Не удалось скачать файл. Проверьте доступность записи.");
     } finally {
       setDownloadingAudio(false);
     }
   }
 
   return (
-    <div className="glass rounded-2xl overflow-hidden border border-ink-700/60">
-      <div className="p-5">
-        <div className="flex items-start gap-3 mb-4">
+    <div className="workspace-panel record-sheet">
+      <div className="record-padding">
+        <div className="record-header">
+          <span className="track-art">{hasAudio?<AudioLines size={23}/>:<FileText size={23}/>}</span>
           <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-2 flex-wrap mb-1">
-              <h3 className="font-semibold truncate">{audio.originalName}</h3>
-              <span className="text-xs px-2 py-0.5 rounded-full bg-ink-700/80 text-ink-300">
-                {formatLanguage(audio.language)}
-              </span>
-              {audio.diarized && (
-                <span className="text-xs px-2 py-0.5 rounded-full bg-accent/20 text-accent-light border border-accent/30">
-                  {a?.speakers?.length ?? 0} спикер.
-                </span>
-              )}
-            </div>
-            <div className="text-xs text-ink-400">
-              {formatTime(audio.durationSec)} · {Math.round(audio.durationSec)} с
+            {draftTitle===null?<div className="record-name">
+              <h2 title={audio.originalName}>{chat.title}</h2>
+              <button className="workspace-icon-button" title="Переименовать запись" aria-label="Переименовать запись" onClick={()=>setDraftTitle(chat.title)}><Pencil size={15}/></button>
+            </div>:<form className="record-name" onSubmit={e=>{e.preventDefault();void rename();}}>
+              <input autoFocus aria-label="Название записи" className="workspace-input" value={draftTitle} disabled={renaming} maxLength={120} onChange={e=>setDraftTitle(e.target.value)} onKeyDown={e=>{if(e.key==="Escape")setDraftTitle(null);}}/>
+              <button disabled={renaming||!draftTitle.trim()} className="workspace-icon-button" aria-label="Сохранить название"><Check size={17}/></button>
+              <button disabled={renaming} type="button" className="workspace-icon-button" aria-label="Отменить переименование" onClick={()=>setDraftTitle(null)}><X size={17}/></button>
+            </form>}
+            <div className="flex items-center gap-2 flex-wrap mt-2 text-xs workspace-muted">
+              <span>{hasAudio ? formatLanguage(audio.language) : "Транскрипт"}</span>
+              {hasAudio && <span>· {formatTime(audio.durationSec)}</span>}
+              {audio.diarized && speakerCount>0 && <span>· Участников {speakerCount}</span>}
+              <span>· Фрагментов {segments.length}</span>
+              {report?.youtubeId && <a className="youtube-source" target="_blank" rel="noopener noreferrer"
+                href={"https://www.youtube.com/watch?v="+encodeURIComponent(report.youtubeId)+"&t="+Math.floor(currentTime)+"s"}
+                onClick={()=>wsRef.current?.pause()}>YouTube · {formatTime(currentTime)} ↗</a>}
             </div>
           </div>
-          <button
-            onClick={refreshAnalysis}
-            disabled={refreshingAnalysis}
-            className="shrink-0 h-11 px-3 rounded-xl border border-ink-700/60 hover:bg-ink-800/40 transition text-sm text-ink-300 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
-            title="Повторно запустить анализ"
-          >
-            <RotateCw className={`w-4 h-4 ${refreshingAnalysis ? "animate-spin" : ""}`} />
-            <span className="hidden sm:inline">Обновить анализ</span>
-          </button>
-          <button
-            onClick={downloadAudio}
-            disabled={downloadingAudio}
-            className="shrink-0 h-11 px-3 rounded-xl border border-ink-700/60 hover:bg-ink-800/40 transition text-sm text-ink-300 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
-            title="Скачать аудио"
-          >
-            <Download className="w-4 h-4" />
-            <span className="hidden sm:inline">Скачать</span>
-          </button>
-          <button
-            onClick={togglePlay}
-            className="shrink-0 w-11 h-11 rounded-xl bg-accent hover:bg-accent-light shadow-glow flex items-center justify-center transition"
-          >
-            {playing ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5 ml-0.5" />}
-          </button>
+          <div className="flex flex-wrap gap-2">
+          <details className="export-box" ref={exportBox}
+            onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))e.currentTarget.open=false;}}
+            onKeyDown={e=>{if(e.key==="Escape")e.currentTarget.open=false;}}>
+            <summary className="workspace-secondary"><Download size={16}/>{downloadingAudio?"Загрузка…":"Скачать"}</summary>
+            <div className="export-menu">
+              {hasAudio&&<button disabled={downloadingAudio} onClick={()=>void download("audio")}><Music2 size={16}/>Исходное аудио</button>}
+              <button disabled={downloadingAudio} onClick={()=>void download("txt")}><FileText size={16}/>Транскрипт TXT</button>
+              {hasAudio&&segments.some(s=>s.end>s.start)&&(["srt","vtt"] as const).map(f=><button key={f} disabled={downloadingAudio} onClick={()=>void download(f)}><Captions size={16}/>Субтитры {f.toUpperCase()}</button>)}
+            </div>
+          </details>
+          <RecordingActions chatId={chat.id} hasAudio={hasAudio} refreshing={refreshingAnalysis}
+            single={!!report?.monologue} canMerge={speakerCount>1||segments.some(s=>!s.speaker)} onUpdate={onUpdate}
+            onAnalyze={refreshAnalysis} onError={setError}/>
+          </div>
         </div>
 
-        <div ref={containerRef} className="rounded-lg overflow-hidden bg-ink-900/40 mb-2" />
-        <div className="text-[11px] text-ink-400 text-right tabular-nums">
-          {formatTime(currentTime)} / {formatTime(audio.durationSec)} {!waveReady && "· загрузка волны…"}
-        </div>
-        {!!audio.transcript?.fullText && (
-          <div className="mt-4 rounded-xl border border-ink-700/60 bg-ink-800/30 p-4">
-            <div className="flex items-center justify-between gap-3 mb-3">
-              <div className="text-xs uppercase tracking-wide text-ink-400">Полная расшифровка</div>
-              {hasLongFullText && (
-                <button
-                  onClick={() => setFullTextExpanded((value) => !value)}
-                  className="text-xs text-accent-light hover:underline"
-                >
-                  {fullTextExpanded ? "Свернуть" : "Развернуть"}
-                </button>
-              )}
+        {error ? <p role="alert" className="workspace-error mt-3">{error}</p> : null}
+      </div>
+        {hasAudio ? <div className="player-panel record-inset">
+          <button onClick={togglePlay} disabled={!waveReady} aria-label={playing ? "Пауза" : "Воспроизвести запись"} className="workspace-primary player-button">
+            {playing ? <Pause size={19} /> : <Play size={19} />}
+          </button>
+          <div className="min-w-0 flex-1">
+            <div className="seek-track" onPointerLeave={()=>setHoverTime(null)}
+              onPointerMove={e=>{const box=e.currentTarget.getBoundingClientRect();setHoverTime(Math.max(0,Math.min(1,(e.clientX-box.left)/box.width)));}}>
+              <div ref={containerRef} className="wave-canvas" />
+              {hoverTime!==null&&waveReady&&<span className="track-hover" style={{left:hoverTime*100+"%"}}><b>{formatTime(hoverTime*audio.durationSec)}</b></span>}
+              {audio.durationSec>0&&<div className="speaker-band">{segments.map((seg,i)=><i key={i} style={{left:seg.start*100/audio.durationSec+"%",width:Math.max(0,seg.end-seg.start)*100/audio.durationSec+"%",background:speakerTone(seg.speaker)??"var(--muted)"}}/>)}</div>}
             </div>
-            <div className={`text-sm leading-7 whitespace-pre-wrap overflow-hidden transition-all ${
-              hasLongFullText && !fullTextExpanded ? "max-h-64" : "max-h-[120rem]"
-            }`}>{audio.transcript.fullText}</div>
-            {hasLongFullText && !fullTextExpanded && (
-              <div className="mt-3 h-10 bg-gradient-to-t from-[color:var(--panel)]/95 to-transparent pointer-events-none -mx-1 -mb-1" />
-            )}
+            <div className="audio-tools">
+              <button disabled={!waveReady} onClick={()=>skip(-10)} aria-label="Назад на 10 секунд"><RotateCcw size={16}/><b>10</b></button>
+              <button disabled={!waveReady} onClick={()=>skip(10)} aria-label="Вперёд на 10 секунд"><b>10</b><RotateCw size={16}/></button>
+              <select aria-label="Скорость воспроизведения" value={speed} onChange={e=>setSpeed(Number(e.target.value))}>
+                {[.5,.75,1,1.25,1.5,1.75,2].map(rate=><option key={rate} value={rate}>{rate}×</option>)}
+              </select>
+              <div className="volume-control">
+                <button type="button" aria-label={volume?"Выключить звук":"Включить звук"}
+                  title={volume?"Выключить звук":"Включить звук"}
+                  onClick={()=>setVolume(volume?0:lastVolume.current)}>
+                  {volume===0?<VolumeX size={17}/>:volume<50?<Volume1 size={17}/>:<Volume2 size={17}/>}
+                </button>
+                <input type="range" min="0" max="100" step="1" value={volume} aria-label="Громкость"
+                  aria-valuetext={volume+"%"} title={"Громкость "+volume+"%"}
+                  onChange={event=>setVolume(Number(event.target.value))}
+                  style={{backgroundImage:`linear-gradient(to right,var(--brand) ${volume}%,var(--line) ${volume}%)`}}/>
+                <output>{volume}%</output>
+              </div>
+              <button role="switch" className="follow-switch" aria-checked={following} title={following?"Автопрокрутка включена":"Автопрокрутка выключена"} onClick={()=>setFollowing(!following)}><i aria-hidden="true"/>Автопрокрутка</button>
+              <span className="text-xs workspace-muted text-right tabular-nums ml-auto">
+              <b>{formatTime(currentTime)}</b> / {formatTime(audio.durationSec)} {audioError ? "· аудио недоступно" : !waveReady && "· загрузка звуковой волны…"}
+              </span>
+            </div>
           </div>
-        )}
+        </div> : null}
+      <div className="record-inset">
+
       </div>
 
-      <div className="border-t border-ink-700/60 px-5">
-        <div className="flex flex-wrap gap-1 -mb-px">
-          {(["summary", "tasks", "facts", "sentiment", "transcript"] as Tab[]).map((t) => (
+      {report?.analysisStale ? (
+        <div role="status" className="workspace-notice record-inset mb-4">
+          {report.audit?.error ? `Транскрипт сохранён. ${report.audit.error}` : "Анализ требует обновления. Запустите его повторно по текущему транскрипту."}
+        </div>
+      ) : null}
+      {report ? (
+        <details className="record-inset my-3 text-xs workspace-muted">
+          <summary className="cursor-pointer font-medium">Журнал обработки</summary>
+          <div className="mt-3 space-y-2">
+            {report.provider === "local" ? <p>Локально · faster-whisper и ECAPA-TDNN</p> : null}
+            {report.provider === "soniox" ? <p>Облачная обработка · Soniox</p> : null}
+            {report.steps.map((step) => <p key={step.agent}><span className={step.status === "warning" ? "workspace-warning" : "workspace-success"}>{step.status === "warning" ? "Проверить" : "Готово"}</span> · {step.detail}</p>)}
+            {report.warnings.map((warning, index) => <p key={index} className="workspace-warning">{warning}</p>)}
+          </div>
+          {report.audit ? (
+            <div className="mt-4 pt-3 border-t border-ink-700/60">
+              <p className="font-medium">Подтверждено {report.audit.accepted} · Исправлено {report.audit.revised} · Исключено {report.audit.omitted}</p>
+              <ol className="mt-3 space-y-2 max-h-64 overflow-y-auto">
+                {report.audit.events.map((event, index) => <li key={index} className="flex flex-wrap gap-x-2 gap-y-0.5">
+                  <span className="shrink-0 text-accent-light">{roleNames[event.role]} · часть {event.part}</span>
+                  <span>{event.detail}</span>
+                </li>)}
+              </ol>
+            </div>
+          ) : null}
+        </details>
+      ) : null}
+
+      <div className="record-tabs">
+        <div className="workspace-tabs" aria-label="Содержимое записи">
+          {(["transcript", "summary"] as Tab[]).map((t) => (
             <button
               key={t}
-              onClick={() => setTab(t)}
-              className={`px-3 py-2.5 text-sm border-b-2 transition ${
-                tab === t
-                  ? "border-accent text-[color:var(--text)]"
-                  : "border-transparent text-ink-400 hover:text-[color:var(--text)]"
-              }`}
+              aria-pressed={tab === t && expanded}
+              onClick={() => { setTab(t); setExpanded(true); }}
             >
-              {t === "summary" && "Сводка"}
-              {t === "tasks" && `Задачи${a?.tasks?.length ? ` · ${a.tasks.length}` : ""}`}
-              {t === "facts" && `Факты${a?.facts?.length ? ` · ${a.facts.length}` : ""}`}
-              {t === "sentiment" && "Эмоции"}
+              {t === "summary" && "Главное"}
               {t === "transcript" && "Транскрипт"}
             </button>
           ))}
           <button
             onClick={() => setExpanded((e) => !e)}
             className="ml-auto px-3 py-2.5 text-ink-400 hover:text-[color:var(--text)]"
-            title={expanded ? "Свернуть" : "Развернуть"}
+            aria-expanded={expanded}
+            aria-label={expanded ? "Свернуть содержимое" : "Развернуть содержимое"}
           >
             {expanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
           </button>
@@ -248,14 +374,12 @@ export default function AudioCard({ chat, onUpdate }: { chat: Chat; onUpdate: ()
       </div>
 
       {expanded && (
-        <div className="p-5 max-h-[420px] overflow-y-auto">
+        <div className={`record-padding overflow-y-auto ${tab === "transcript" ? "max-h-[640px]" : "max-h-[420px]"}`}>
           {tab === "summary" && (
             <div className="space-y-4">
-              <div className="flex items-center gap-2 text-sm">
-                {SENTIMENT_ICON[a?.sentimentOverall ?? "neutral"]}
-                <span className="text-[color:var(--text)]">Общая тональность: <b>{a?.sentimentOverall ?? "neutral"}</b></span>
-              </div>
-              <p className="text-[15px] leading-relaxed">{a?.summary || "Сводка не сформирована."}</p>
+
+              <h4 className="font-semibold">О чём разговор</h4>
+              <p className="summary-copy text-[15px] leading-relaxed">{a?.summary ? readableSpeakers(report?.monologue?a.summary.replace(/SPEAKER_\d+/g,"SPEAKER_00"):a.summary,labels) : "Сводка не сформирована."}</p>
               {!!a?.keywords?.length && (
                 <div className="flex flex-wrap gap-1.5 pt-2">
                   {a.keywords.map((k, i) => (
@@ -266,36 +390,41 @@ export default function AudioCard({ chat, onUpdate }: { chat: Chat; onUpdate: ()
             </div>
           )}
 
-          {tab === "tasks" && (
-            <div className="space-y-2">
+          {tab==="summary"&&!report?.analysisStale&&a?.summary&&
+            <TopicExcerpts segments={segments} labels={labels} timed={hasAudio} summary={a.summary} onOpen={showEvidence}/>}
+          {tab === "summary" && !!a?.tasks?.length && (
+            <div className="space-y-2 mt-5">
+              <h4 className="font-semibold">Задачи</h4>
               {a?.tasks?.length ? a.tasks.map((t, i) => (
                 <div key={i} className="rounded-lg border border-ink-700/60 bg-ink-800/30 p-3">
-                  <div className="text-sm">{t.text}</div>
+                  <div className="text-sm">{readableSpeakers(t.text,labels)}</div>
                   <div className="flex flex-wrap gap-2 mt-2 text-xs text-ink-400">
-                    {t.assignee && <span>👤 {t.assignee}</span>}
+                    {t.assignee && <span>👤 {speakerLabel(t.assignee, labels)}</span>}
                     {t.due && <span>📅 {t.due}</span>}
                     {t.timestamp && (
                       <button
                         className="px-2 py-0.5 rounded-full bg-accent/15 text-accent-light hover:bg-accent/25"
-                        onClick={() => seekTo(parseTimestamp(t.timestamp ?? "0"))}
+                        onClick={() => openTime(parseTimestamp(t.timestamp ?? "0"))}
                       >
                         ▶ {t.timestamp}
                       </button>
                     )}
                   </div>
+                  <EvidenceList items={t.evidence} onOpen={showEvidence} />
                 </div>
               )) : <div className="text-ink-400 text-sm">Задач не выделено.</div>}
             </div>
           )}
 
-          {tab === "facts" && (
-            <div className="space-y-2">
+          {tab === "summary" && !!a?.facts?.length && (
+            <div className="space-y-2 mt-5">
+              <h4 className="font-semibold">Упоминания</h4>
               {a?.facts?.length ? a.facts.map((f, i) => (
                 <div key={i} className="rounded-lg border border-ink-700/60 bg-ink-800/30 p-3 flex items-start gap-3">
-                  {f.type && <span className="text-[10px] uppercase tracking-wide px-2 py-0.5 rounded-full bg-accent/15 text-accent-light shrink-0">{f.type}</span>}
-                  <div className="text-sm flex-1 text-[color:var(--text)]">{f.text}</div>
+                  {f.type && <span className="text-[10px] uppercase tracking-wide px-2 py-0.5 rounded-full bg-accent/15 text-accent-light shrink-0">{({PERSON:"Имя",ORG:"Организация",DATE:"Дата",LOCATION:"Место",LOC:"Место",TIME:"Время",MONEY:"Сумма",NUMBER:"Число",PRODUCT:"Продукт",EVENT:"Событие"} as Record<string,string>)[f.type.toUpperCase()]??"Факт"}</span>}
+                  <div className="text-sm flex-1 min-w-0 text-[color:var(--text)]">{readableSpeakers(f.text,labels)}<EvidenceList items={f.evidence} onOpen={showEvidence} /></div>
                   {f.timestamp && (
-                    <button onClick={() => seekTo(parseTimestamp(f.timestamp ?? "0"))} className="text-xs text-accent-light hover:underline shrink-0">
+                    <button onClick={() => openTime(parseTimestamp(f.timestamp ?? "0"))} className="text-xs text-accent-light hover:underline shrink-0">
                       ▶ {f.timestamp}
                     </button>
                   )}
@@ -304,89 +433,8 @@ export default function AudioCard({ chat, onUpdate }: { chat: Chat; onUpdate: ()
             </div>
           )}
 
-          {tab === "sentiment" && (
-            <div className="space-y-2">
-              {a?.sentimentTimeline?.length ? a.sentimentTimeline.map((s, i) => (
-                <div key={i} className="flex items-center gap-3 text-sm">
-                  <button onClick={() => seekTo(s.start)} className="font-mono text-accent-light hover:underline w-20">
-                    {formatTime(s.start)}
-                  </button>
-                  <span className={`px-2 py-0.5 rounded-full text-xs ${
-                    s.label === "positive" ? "bg-emerald-500/20 text-[color:var(--text)]"
-                    : s.label === "negative" ? "bg-rose-500/20 text-[color:var(--text)]"
-                    : "bg-slate-500/15 text-ink-300"
-                  }`}>{s.label}</span>
-                  <div className="flex-1 h-1.5 rounded-full bg-ink-800">
-                    <div className="h-full rounded-full bg-accent" style={{ width: `${Math.round((s.score ?? 0.5) * 100)}%` }} />
-                  </div>
-                </div>
-              )) : <div className="text-ink-400 text-sm">Динамика эмоций недоступна.</div>}
-            </div>
-          )}
-
           {tab === "transcript" && (
-            <div className="space-y-2">
-              {!!a?.speakers?.length && (
-                <div className="flex flex-wrap gap-2 mb-3 pb-3 border-b border-ink-700/60">
-                  {a.speakers.map((sp) => (
-                    <div key={sp.id} className={`text-xs px-2 py-1 rounded-full border flex items-center gap-1 ${speakerColor(sp.id)}`}>
-                      {editingSpeaker === sp.id ? (
-                        <>
-                          <input
-                            value={editValue}
-                            onChange={(e) => setEditValue(e.target.value)}
-                            className="bg-transparent outline-none w-24 text-xs"
-                            autoFocus
-                          />
-                          <button onClick={() => saveSpeaker(sp.id)}><Check className="w-3 h-3" /></button>
-                          <button onClick={() => setEditingSpeaker(null)}><X className="w-3 h-3" /></button>
-                        </>
-                      ) : (
-                        <>
-                          <span>{speakerLabel(sp.id, labels)}</span>
-                          <span className="opacity-60">· {Math.round(sp.talkTimeSec)}с</span>
-                          <button
-                            onClick={() => { setEditingSpeaker(sp.id); setEditValue(labels[sp.id] ?? ""); }}
-                            className="opacity-60 hover:opacity-100"
-                          >
-                            <Edit3 className="w-3 h-3" />
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-              {segments.map((s, i) => {
-                const active = currentTime >= s.start && currentTime < s.end;
-                return (
-                  <div
-                    key={i}
-                    onClick={() => seekTo(s.start)}
-                    className={`flex gap-3 p-2 rounded-lg cursor-pointer transition ${
-                      active ? "bg-accent/15 border border-accent/30" : "hover:bg-ink-800/40 border border-transparent"
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        seekTo(s.start);
-                      }}
-                      className="shrink-0 w-14 text-left font-mono text-xs text-accent-light tabular-nums pt-0.5 hover:underline"
-                    >
-                      {formatTime(s.start)}
-                    </button>
-                    {s.speaker && (
-                      <div className={`shrink-0 text-[10px] px-1.5 py-0.5 rounded border h-fit ${speakerColor(s.speaker)}`}>
-                        {speakerLabel(s.speaker, labels)}
-                      </div>
-                    )}
-                    <div className="text-sm flex-1">{s.text}</div>
-                  </div>
-                );
-              })}
-            </div>
+            <SpeakerTranscript chatId={chat.id} bookmarks={chat.bookmarks} durations={a?.speakers} jump={jump} follow={playing&&following} segments={segments} labels={labels} report={report} currentTime={currentTime} onSeek={seekTo} onUpdate={onUpdate} hasAudio={hasAudio} focusIndex={focusIndex} />
           )}
         </div>
       )}
@@ -394,11 +442,47 @@ export default function AudioCard({ chat, onUpdate }: { chat: Chat; onUpdate: ()
   );
 }
 
+function TopicExcerpts({segments,labels,timed,summary,onOpen}:{
+  segments:Segment[];labels:Record<string,string>;timed:boolean;summary:string;onOpen:(index:number)=>void;
+}){
+  // Select distinct passages across the timeline with vocabulary shared by the summary.
+  const stems=(text:string)=>new Set((text.toLowerCase().replaceAll("ё","е").match(/[а-яa-z]{5,}/gu)??[]).map(w=>w.slice(0,5)));
+  const topics=stems(summary);
+  const parts=Math.min(3,Math.ceil(segments.length/4));
+  const picks=new Map<number,{index:number;score:number}>();
+  segments.forEach((s,index)=>{
+    const part=Math.floor(index*parts/segments.length);
+    const score=[...stems(s.text)].filter(t=>topics.has(t)).length;
+    if(score>0 && score>(picks.get(part)?.score??0))picks.set(part,{index,score});
+  });
+  if(!picks.size)return null;
+  return <section className="summary-excerpts">
+    <h4 className="font-semibold">Фрагменты по теме</h4>
+    {[...picks.values()].map(({index})=>{
+      const segment=segments[index];
+      return <button key={index} onClick={()=>onOpen(index)}>
+        <span>{timed?<><Play size={12}/>{formatTime(segment.start)}</>:"№"+(index+1)}</span>
+        <div>{segment.speaker&&<b>{speakerLabel(segment.speaker,labels)} · </b>}{segment.text}</div>
+      </button>;
+    })}
+  </section>;
+}
+
+function EvidenceList({ items, onOpen }: { items?: Evidence[]; onOpen: (index: number) => void }) {
+  if (!items?.length) return null;
+  return <ul className="mt-2 space-y-1">
+    {items.map(({ segmentIndex, quote }, index) => <li key={`${segmentIndex}:${index}`}>
+      <button type="button" className="text-left text-xs text-accent-light hover:underline" onClick={() => onOpen(segmentIndex)}>«{quote}»</button>
+    </li>)}
+  </ul>;
+}
+
 function formatLanguage(language?: string) {
   const normalized = (language ?? "").toLowerCase();
-  if (!normalized) return "?";
-  if (normalized === "en" || normalized === "english") return "ENGLISH";
-  if (normalized === "ru" || normalized === "russian") return "RUSSIAN";
+  if (!normalized) return "Язык не определён";
+  if (normalized === "mixed") return "Несколько языков";
+  if (normalized === "en" || normalized === "english") return "Английский";
+  if (normalized === "ru" || normalized === "russian") return "Русский";
   return normalized.toUpperCase();
 }
 

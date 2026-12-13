@@ -1,115 +1,145 @@
 import { useEffect, useState } from "react";
-import { Download, Trash2, User as UserIcon, Save, Copy, Check } from "lucide-react";
-import { api, API_BASE, CLIENT_ID } from "../lib/client";
+import { Check, Copy, Download, Save, Trash2 } from "lucide-react";
+import { api, apiError, CLIENT_ID, notifyRecordsChanged } from "../lib/client";
+import ConnectionOverview from "../components/ConnectionOverview";
 
-type User = { id: string; displayName: string | null; createdAt: string };
+type User = { displayName: string | null };
 
 export default function ProfilePage() {
-  const [user, setUser] = useState<User | null>(null);
   const [name, setName] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [copied, setCopied] = useState(false);
-
-  async function load() {
-    const { data } = await api.get<User>("/me");
-    setUser(data);
-    setName(data?.displayName ?? "");
+  const [originalName, setOriginalName] = useState("");
+  const [ready, setReady] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [restoreId,setRestoreId]=useState("");
+  async function restore(event:React.FormEvent){
+    event.preventDefault();
+    const id=restoreId.trim();
+    if(!id||id===CLIENT_ID)return;
+    if(!confirm("Открыть другую рабочую область? Для возврата понадобится текущий идентификатор. Сохраните его заранее."))return;
+    setBusy(true);
+    try{
+      await api.post("/workspace/verify",{id});
+      localStorage.setItem("clientId",id);
+      location.assign("/");
+    }catch(error){
+      setFeedback({level:"error",text:apiError(error,"Не удалось открыть рабочую область.")});
+    }finally{setBusy(false);}
   }
+  const [feedback, setFeedback] = useState<{ level: "success" | "error"; text: string }>();
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => {
+    const controller = new AbortController();
+    api.get<User>("/me", { signal: controller.signal }).then(({ data }) => {
+      setName(data.displayName ?? "");
+      setOriginalName(data.displayName ?? "");
+      setReady(true);
+    }).catch(() => {
+      if (!controller.signal.aborted) setFeedback({ level: "error", text: "Не удалось загрузить профиль." });
+    });
+    return () => controller.abort();
+  }, []);
 
-  async function save() {
-    setSaving(true);
+  async function save(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true);
     try {
-      await api.patch("/me", { displayName: name });
-      await load();
-    } finally { setSaving(false); }
+      const { data } = await api.patch<User>("/me", { displayName: name });
+      setName(data.displayName ?? "");
+      setOriginalName(data.displayName ?? "");
+      setFeedback({ level: "success", text: "Имя сохранено." });
+    } catch (error) {
+      setFeedback({ level: "error", text: apiError(error, "Не удалось сохранить имя.") });
+    } finally {
+      setBusy(false);
+    }
   }
 
-  function copyId() {
-    navigator.clipboard.writeText(CLIENT_ID);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+  async function copyId() {
+    try {
+      await navigator.clipboard.writeText(CLIENT_ID);
+      setFeedback({ level: "success", text: "Идентификатор скопирован." });
+    } catch {
+      setFeedback({ level: "error", text: "Не удалось скопировать идентификатор." });
+    }
   }
 
-  function exportData() {
-    window.open(`${API_BASE}/api/export`, "_blank");
-    // need header — use form trick
-    fetch(`${API_BASE}/api/export`, { headers: { "X-Client-Id": CLIENT_ID } })
-      .then((r) => r.blob())
-      .then((b) => {
-        const url = URL.createObjectURL(b);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `export-${CLIENT_ID}.zip`;
-        a.click();
-        URL.revokeObjectURL(url);
-      });
+  async function exportData() {
+    setBusy(true);
+    try {
+      const { data } = await api.get<Blob>("/export", { responseType: "blob" });
+      const url = URL.createObjectURL(data);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "audiochat-export.zip";
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setFeedback({ level: "success", text: "Экспорт подготовлен." });
+    } catch {
+      setFeedback({ level: "error", text: "Не удалось экспортировать данные." });
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function clearAll() {
-    if (!confirm("Удалить ВСЕ ваши чаты и аудио? Действие необратимо.")) return;
-    const { data } = await api.get<any[]>("/chats");
-    for (const c of data) await api.delete(`/chats/${c.id}`);
-    alert("Очищено");
+    if (!confirm("Удалить все записи, транскрипты, диалоги общего чата и сообщения? Действие необратимо.")) return;
+    setBusy(true);
+    try {
+      await api.delete("/chats");
+      localStorage.removeItem("echo-chat-" + CLIENT_ID);
+      notifyRecordsChanged();
+      setFeedback({ level: "success", text: "История удалена." });
+    } catch (error) {
+      setFeedback({ level: "error", text: apiError(error, "Не удалось очистить историю.") });
+    } finally {
+      setBusy(false);
+    }
   }
 
-  return (
-    <div className="flex-1 overflow-y-auto p-8">
-      <div className="max-w-2xl mx-auto space-y-6">
-        <div>
-          <h1 className="text-3xl font-bold mb-1 gradient-text">Личный кабинет</h1>
-          <p className="text-ink-400">Профиль и данные</p>
-        </div>
-
-        <div className="glass rounded-2xl p-6">
-          <div className="flex items-center gap-4 mb-6">
-            <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-accent to-accent-glow shadow-glow flex items-center justify-center">
-              <UserIcon className="w-7 h-7 text-white" />
+  return <div className="page-scroll">
+    <div className="workspace-page">
+      <header className="workspace-heading">
+        <h1>Настройки</h1>
+        <p>Подключения, профиль и данные рабочей области.</p>
+      </header>
+      <div id="connections" className="mb-4"><ConnectionOverview details /></div>
+      <div className="workspace-grid">
+        <section className="workspace-panel settings-panel">
+          <h2 className="workspace-section-title mb-4">Профиль</h2>
+          <form onSubmit={save}>
+            <label className="block text-sm workspace-muted mb-1" htmlFor="profile-name">Отображаемое имя</label>
+            <div className="flex flex-wrap gap-2">
+              <input id="profile-name" className="workspace-input flex-1 min-w-[130px]" value={name} maxLength={60}
+                disabled={!ready || busy} onChange={(event) => setName(event.target.value)} placeholder="Ваше имя" />
+              <button className="workspace-primary" disabled={!ready || busy || name === originalName}><Save size={15} /> Сохранить</button>
             </div>
-            <div>
-              <div className="font-semibold text-lg">{user?.displayName || "Без имени"}</div>
-              <div className="text-xs text-ink-400">с {user?.createdAt ? new Date(user.createdAt).toLocaleDateString() : "—"}</div>
-            </div>
-          </div>
-
-          <label className="block text-sm text-ink-400 mb-1">Отображаемое имя</label>
-          <div className="flex gap-2 mb-4">
-            <input
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="Иван"
-              className="flex-1 rounded-lg bg-ink-800/60 border border-ink-700 focus:border-accent focus:outline-none px-3 py-2"
-            />
-            <button onClick={save} disabled={saving} className="px-4 py-2 rounded-lg bg-accent hover:bg-accent-light shadow-glow disabled:opacity-50 flex items-center gap-2">
-              <Save className="w-4 h-4" /> Сохранить
-            </button>
-          </div>
-
-          <label className="block text-sm text-ink-400 mb-1">Идентификатор</label>
+          </form>
+          <label className="block text-sm workspace-muted mt-4 mb-1" htmlFor="workspace-id">Идентификатор рабочей области</label>
           <div className="flex gap-2">
-            <input readOnly value={CLIENT_ID} className="flex-1 rounded-lg bg-ink-800/60 border border-ink-700 px-3 py-2 font-mono text-xs" />
-            <button onClick={copyId} className="px-3 py-2 rounded-lg border border-ink-700 hover:bg-ink-800">
-              {copied ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
-            </button>
+            <input id="workspace-id" className="workspace-input flex-1" type="password" value={CLIENT_ID} readOnly />
+            <button className="workspace-secondary" type="button" onClick={() => void copyId()} aria-label="Скопировать идентификатор"><Copy size={15} /></button>
           </div>
-          <div className="text-xs text-ink-400 mt-2">
-            Этот ID хранится в браузере и используется вместо логина. Сохраните его, чтобы не потерять историю.
-          </div>
-        </div>
-
-        <div className="glass rounded-2xl p-6">
-          <h3 className="font-semibold mb-3">Данные</h3>
+          <p className="workspace-muted mt-2 text-xs">Сохраните идентификатор отдельно. Он открывает доступ к записям и диалогам в этой базе. Не передавайте его другим людям.</p>
+          <details className="mt-4 text-sm">
+            <summary className="cursor-pointer">Восстановить доступ по идентификатору</summary>
+            <form onSubmit={restore} className="flex flex-wrap gap-2 mt-3">
+              <input aria-label="Идентификатор для восстановления" autoComplete="off" type="password" className="workspace-input flex-1" placeholder="Сохранённый идентификатор" maxLength={128} value={restoreId} onChange={e=>setRestoreId(e.target.value)}/>
+              <button disabled={busy||!restoreId.trim()||restoreId.trim()===CLIENT_ID} className="workspace-secondary">Открыть</button>
+            </form>
+          </details>
+        </section>
+        <section className="workspace-panel settings-panel">
+          <h2 className="workspace-section-title mb-4">Данные</h2>
+          <p className="text-sm workspace-muted mb-3">В ZIP войдут транскрипты, сообщения и диалоги общего чата со ссылками на источники. Аудиофайлы скачиваются отдельно.</p>
           <div className="flex flex-wrap gap-2">
-            <button onClick={exportData} className="px-4 py-2 rounded-lg border border-ink-700 hover:bg-ink-800 flex items-center gap-2">
-              <Download className="w-4 h-4" /> Экспортировать (zip)
-            </button>
-            <button onClick={clearAll} className="px-4 py-2 rounded-lg border border-rose-500/40 text-rose-300 hover:bg-rose-500/10 flex items-center gap-2">
-              <Trash2 className="w-4 h-4" /> Очистить историю
-            </button>
+            <button className="workspace-secondary" type="button" disabled={busy} onClick={() => void exportData()}><Download size={15} /> Экспортировать</button>
+            <button className="workspace-secondary danger-action" type="button" disabled={busy} onClick={() => void clearAll()}><Trash2 size={15} /> Очистить историю</button>
           </div>
-        </div>
+        </section>
       </div>
+      {feedback ? <p role={feedback.level === "error" ? "alert" : "status"} className={feedback.level === "error" ? "workspace-error mt-4" : "workspace-success flex items-center gap-2 mt-4"}>
+        {feedback.level === "success" ? <Check size={16} /> : null}{feedback.text}
+      </p> : null}
     </div>
-  );
+  </div>;
 }

@@ -1,0 +1,2 @@
+# Optional Windows acceleration for NVIDIA GPUs with a CUDA 12 compatible driver.
+nvidia-cublas-cu12==12.9.2.10; sys_platform == "win32"

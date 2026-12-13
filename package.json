@@ -4,6 +4,8 @@
   "version": "1.0.0",
   "scripts": {
     "dev": "concurrently -n backend,frontend -c cyan,green \"npm:dev:backend\" \"npm:dev:frontend\"",
+    "dev:local": "concurrently -k -n audio,app -c magenta,cyan \"npm:dev:ml\" \"npm:dev\"",
+    "dev:ml": "cd ml-service && .venv\\Scripts\\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000",
     "dev:backend": "cd backend && npm run dev",
     "dev:frontend": "cd frontend && npm run dev",
     "install:all": "npm install && cd backend && npm install && cd ../frontend && npm install"

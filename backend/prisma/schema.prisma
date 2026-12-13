@@ -10,9 +10,38 @@ datasource db {
 model User {
   id          String   @id
   displayName String?
+  audioMode   String   @default("local")
   createdAt   DateTime @default(now())
   chats       Chat[]
   audios      Audio[]
+  dialogs     Dialog[]
+}
+
+model Dialog {
+  id         String   @id @default(cuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title      String
+  importHash String?
+  pinned     Boolean  @default(false)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+  entries    DialogEntry[]
+
+  @@unique([userId, importHash])
+  @@index([userId, pinned, updatedAt])
+}
+
+model DialogEntry {
+  id        Int      @id @default(autoincrement())
+  dialogId  String
+  dialog    Dialog   @relation(fields: [dialogId], references: [id], onDelete: Cascade)
+  question  String
+  scope     String
+  points    String
+  createdAt DateTime @default(now())
+
+  @@index([dialogId, id])
 }
 
 model Chat {
@@ -23,10 +52,42 @@ model Chat {
   audioId   String?   @unique
   audio     Audio?    @relation(fields: [audioId], references: [id], onDelete: SetNull)
   messages  Message[]
+  pinned    Boolean   @default(false)
+  bookmarks Bookmark[]
+  processingJob ProcessingJob?
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
 
   @@index([userId, updatedAt])
+}
+
+model Bookmark {
+  chatId       String
+  segmentIndex Int
+  chat         Chat @relation(fields: [chatId], references: [id], onDelete: Cascade)
+  note         String @default("")
+  updatedAt    DateTime @updatedAt
+
+  @@id([chatId, segmentIndex])
+}
+
+model ProcessingJob {
+  chatId       String   @id
+  chat         Chat     @relation(fields: [chatId], references: [id], onDelete: Cascade)
+  kind         String
+  status       String   @default("queued")
+  stage        String   @default("queued")
+  originalName String
+  storagePath  String?
+  text         String?
+  transcription String?
+  language     String?
+  provider     String?
+  error        String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([status, createdAt])
 }
 
 model Audio {
@@ -51,6 +112,7 @@ model Transcript {
   audio    Audio  @relation(fields: [audioId], references: [id], onDelete: Cascade)
   fullText String
   segments String // JSON
+  processingReport String? // JSON: agent steps, quality issues and cleanup warnings
 }
 
 model Analysis {

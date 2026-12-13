@@ -1,73 +1,38 @@
-"""FastAPI ML-сервис: транскрипция аудио через WhisperX + диаризация pyannote."""
-from __future__ import annotations
+"""Loopback HTTP service for audio transcription and diarization."""
 
-import os
+import logging
 import tempfile
-from pathlib import Path
+from threading import Lock
+from typing import Literal
 
-from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import FastAPI, Form, HTTPException, UploadFile
 
-from pipeline import TranscriptionPipeline
+from pipeline import CACHE, InvalidAudio, TranscriptionPipeline
 
-load_dotenv()
-load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+# Keep multipart spills on the project drive alongside the decoded waveform.
+(CACHE / "tmp").mkdir(parents=True, exist_ok=True)
+tempfile.tempdir = str(CACHE / "tmp")
 
-app = FastAPI(title="Audio Transcription Service", version="1.0.0")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-pipeline: TranscriptionPipeline | None = None
-
-
-@app.on_event("startup")
-def _startup() -> None:
-    global pipeline
-    pipeline = TranscriptionPipeline(
-        model_name=os.getenv("WHISPER_MODEL", "medium"),
-        device=os.getenv("WHISPER_DEVICE", "cpu"),
-        compute_type=os.getenv("WHISPER_COMPUTE_TYPE", "int8"),
-        hf_token=os.getenv("HUGGINGFACE_TOKEN") or None,
-        diarization=os.getenv("DIARIZATION", "true").lower() == "true",
-    )
+logger = logging.getLogger(__name__)
+app = FastAPI(title="АудиоЧат — локальная обработка аудио")
+pipeline = TranscriptionPipeline()
+inference_lock = Lock()
 
 
 @app.get("/health")
-def health() -> dict:
-    return {
-        "ok": True,
-        "model": os.getenv("WHISPER_MODEL", "medium"),
-        "device": os.getenv("WHISPER_DEVICE", "cpu"),
-        "diarization": pipeline.diarization_enabled if pipeline else False,
-    }
+def health():
+    return {"ok": True, "model": pipeline.model_name, "diarization": "ECAPA-TDNN",
+            "device": pipeline.device, "computeType": pipeline.compute_type}
 
 
 @app.post("/transcribe")
-async def transcribe(file: UploadFile = File(...)) -> dict:
-    if pipeline is None:
-        raise HTTPException(503, "Pipeline not ready")
-
-    suffix = Path(file.filename or "audio").suffix or ".bin"
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-        tmp.write(await file.read())
-        tmp_path = tmp.name
-
+def transcribe(file: UploadFile, language: Literal["ru", "en"] | None = Form(default=None),
+               job_id: str | None = Form(default=None, pattern=r"^[a-z0-9_-]{1,80}$")):
     try:
-        result = pipeline.transcribe(tmp_path)
-    except Exception as exc:  # noqa: BLE001
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(500, f"Transcription failed: {type(exc).__name__}: {exc}") from exc
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-
-    return result
+        with inference_lock:
+            return pipeline.transcribe(file.file, language, job_id)
+    except InvalidAudio as error:
+        raise HTTPException(422, str(error)) from error
+    except Exception as error:
+        logger.exception("Local audio processing failed")
+        raise HTTPException(503, "Ошибка локальной обработки. Проверьте журнал ML-сервиса.") from error
